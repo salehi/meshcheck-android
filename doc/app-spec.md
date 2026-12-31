@@ -302,6 +302,9 @@ unchanged. Implementation notes specific to Android:
   it cannot run scheduled Monitors on its own clock. `ClientHello` leaves
   `supports_assignments = false`, the platform excludes mobile Nodes anyway,
   and a stray `AssignmentSet` / `SlotResultBatchAck` is logged and ignored.
+- **No sweeps** — `sweep` (agent 0.5.0, the platform's range scans) is neither
+  implemented nor advertised. A stray one is acked once and answered with
+  `INCONCLUSIVE`; no probe is sent.
 - **Always ack** — every Task gets exactly one `TaskAck`, `ACCEPTED` or
   `REJECTED_*`. A rejection resolves the Task on the platform at once.
 - **Reconnect** — on any drop, reconnect with a fresh `ServerHello`/
@@ -360,6 +363,10 @@ eventually drops old subprotocol versions (`426 Upgrade Required` after a
 transition period). The app must therefore include a **version check on
 connect** that nudges the user to update — otherwise sideloaded installs
 silently die at a protocol bump.
+
+The nudge, and the "Update required" state after a `426`, both open the newest
+GitHub release (`https://github.com/salehi/meshcheck-android/releases/latest`).
+Nothing is on Google Play yet; revisit the link once it is.
 
 ---
 

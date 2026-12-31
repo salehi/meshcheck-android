@@ -99,6 +99,10 @@ message Envelope {
     Shutdown shutdown = 41;
     Error error = 42;
     UpdateAvailable update_available = 43;
+
+    AssignmentSet assignment_set = 50;              // §Standing Assignments
+    SlotResultBatch slot_result_batch = 51;
+    SlotResultBatchAck slot_result_batch_ack = 52;
   }
 }
 
@@ -117,6 +121,8 @@ message ClientHello {
   string platform = 2;          // "linux/amd64", "windows/amd64", etc.
   Capabilities capabilities = 3;
   bytes ed25519_pubkey = 4;     // the Node's Result-signing public key
+  bool supports_assignments = 5;      // runs standing assignments (agent 0.4.0+)
+  int32 probe_budget_per_minute = 6;  // assignment probes a minute it will run; 0 = platform default
 }
 
 message Heartbeat {
@@ -183,6 +189,8 @@ enum TaskAckStatus {
   TASK_ACK_REJECTED_INCAPABLE = 3;
   TASK_ACK_REJECTED_INVALID = 4;
 }
+// A rejection resolves the Task immediately as `rejected`, with the reason
+// recorded (tasks.rejection). The platform does not retry it on another Node.
 
 message TaskCancel {
   string task_id = 1;
@@ -270,6 +278,80 @@ task_id || check_id || outcome (uint32 BE) || measurements (raw bytes) || starte
 
 The platform verifies every signature on receipt. A Result whose signature fails verification is discarded and does not enter the system. There is no Reliability Score, so a discard carries no scoring penalty — see [trust-and-scoring.md](../architecture/trust-and-scoring.md).
 
+A `SlotResult` (standing assignments, below) is signed over its own canonical form, domain-separated so neither signature can stand in for the other:
+
+```
+"meshcheck-slot-result-v1\0" || assignment_id || 0x00 || slot (int64 BE) || outcome (uint32 BE) || measurements || started_at (int64 BE) || completed_at (int64 BE)
+```
+
+Both forms live in `pkg/resultsig`. When the platform stores a slot's Result, it keeps the slot hash in `signature_canonical_hash`, and the run's `checks.slot`, so the signature can be re-verified later.
+
+---
+
+## Standing Assignments
+
+Since agent 0.4.0 (Phase 12C, [phase-12-monitoring-at-scale.md](../decisions/phases/phase-12-monitoring-at-scale.md)), a scheduled Monitor can run without one Task per run. The platform gives the Node a **standing assignment**: "run this check every interval, at this phase". The Node fires every slot itself and streams the signed results back in batches. The platform sends a new set only when something changes.
+
+```proto
+message AssignmentSet {         // platform → agent
+  int64 version = 1;            // increases with every set sent to this Node
+  bool full = 2;                // drop every assignment not in upserts
+  repeated Assignment upserts = 3;
+  repeated string removes = 4;  // assignment_ids to stop
+}
+message Assignment {
+  string assignment_id = 1;     // the Monitor ID
+  string check_type = 2;
+  string target = 3;
+  bytes parameters = 4;         // JSON, as TaskAssignment.parameters
+  int32 interval_seconds = 5;
+  int32 phase_ms = 6;           // slot 0 starts this far into the interval
+  int32 timeout_ms = 7;
+}
+message SlotResult {            // signed; see above
+  string assignment_id = 1;
+  int64 slot = 2;
+  ResultOutcome outcome = 3;
+  bytes measurements = 4;
+  int64 started_at = 5;
+  int64 completed_at = 6;
+  bytes signature = 7;
+}
+message SlotResultBatch    { string batch_id = 1; repeated SlotResult results = 2; }   // agent → platform
+message SlotResultBatchAck { string batch_id = 1; int32 accepted = 2; int32 refused = 3; }
+```
+
+- **Who gets them.** Only an agent whose `ClientHello` sets `supports_assignments` gets them. Every other agent keeps receiving Tasks. Mobile Nodes never get them, because their OS suspends the agent. Peer Nodes get them only when the admin setting `assignments_peer_nodes` allows it (the trust gate below). The planner never assigns a Node more probes a minute than its `probe_budget_per_minute`.
+- **Slots.** Slot *k* of an assignment starts at unix millisecond `k × interval_seconds × 1000 + phase_ms`, on the platform's clock (`pkg/slot`, shared by both sides). The phase is a hash of the Monitor ID, so Monitors with one interval spread across it instead of firing together. The agent measures its clock offset from `ServerHello`'s `Envelope.sent_at`, and computes every next firing from the slot index, never as "now plus the interval", so it cannot drift. A result names its slot, so grouping never depends on the Node's own clock.
+- **Sets.** Sets apply in arrival order. A connection always begins with a full set, so a reconnect corrects anything that changed while the Node was away. Assignments keep running through a short disconnect.
+- **Results.** The agent batches results (once a second, at most 100) and resends a batch until it is acknowledged, dropping results older than five minutes. The platform refuses a result whose assignment is not this Node's, whose slot is in the future or already closed, or whose signature fails. A refusal is counted in the ack and not retried.
+- **Runs.** The platform closes a slot when every Node expected in it has reported, or when its probe window and a short grace have passed. A Node expected but silent is recorded as `timed_out`. An assigned Monitor's closed slot becomes an ordinary run (a Check carrying the slot, its Tasks, Results and Verdict), so it reads like any other run.
+- **Trust gate.** A Node with standing assignments knows its work in advance, which makes faking results easier than with unannounced Tasks. Until the mitigations in [threat-model.md](../security/threat-model.md) are accepted (cross-network overlap, unannounced spot checks, divergence), only operator VPS Nodes get assignments.
+
+---
+
+## Sweeps
+
+Since agent 0.5.0, a Node can ping a whole block of IPv4 addresses in one job. The platform builds its [range scans](../decisions/range-scans.md) from these. A sweep uses the ordinary `TaskAssignment`, `TaskAck` and `ResultSubmit` messages with `check_type` `sweep`, so the `.proto` did not change. Its `task_id` starts with `scan:`, and its `check_id` is the scan's ID. Neither names a row in `tasks` or `checks`.
+
+```
+parameters                                      measurements
+{                                               {
+  "prefix":   "198.51.100.0/24",                  "replied":    "<32 bytes, base64>",
+  "rate_pps": 50,                                 "sent":       431,
+  "control":  ["1.1.1.1", "8.8.8.8"]              "control_ok": true
+}                                               }
+```
+
+- **Who gets them.** Only a Node that lists `sweep` in its `supported_check_types`. The agent lists it when it can send ICMP and its owner has not set `sweep_max_pps` to 0.
+- **Parameters.** `prefix` is an IPv4 network from /24 to /32, given by its network address. `rate_pps` is 1 to 1000. The Node uses the lower of it and `sweep_max_pps` (default 200). `control` lists 1 to 16 IPv4 addresses that are known to answer. The `target` field repeats the prefix, and the agent ignores it. The agent does not refuse private or reserved networks: leaving them out is the platform's job.
+- **One at a time.** A sweep runs in a lane of its own. It takes no Task slot, and `max_inflight_tasks` does not cover it. The Node refuses a second sweep with `TASK_ACK_REJECTED_OVERLOAD`.
+- **How it pings.** Every address of the block in shuffled order, then the control addresses, then the silent addresses of the block once more. The Node waits 2 seconds for late replies. A reply counts only if both its source address and its sequence number match.
+- **Bitmap.** Bit `n % 8` of byte `n / 8`, from the least significant bit, stands for the address whose last octet is *n*. This is also the case in a block smaller than a /24.
+- **Outcome.** `PASS`: the sweep finished, and a control address answered. Only now does a 0 bit mean silence. `INCONCLUSIVE`: no control address answered, the block could not be pinged, or an error occurred (`measurements` is then `{"error": "…"}`). `TIMEOUT`: the deadline cut it short; `sent` shows how far it got. A sweep never returns `FAIL`.
+- **Results.** The platform accepts one result per sweep, from the Node that has it, with a valid signature. It gives a sweep up a few seconds after its deadline, or when the Node disconnects. A result that comes later gets a `ResultAck` with `persisted = false`.
+- **No cancellation.** When a scan is cancelled, the sweep that a Node already has runs to its end.
+
 ---
 
 ## The Conversation
@@ -330,16 +412,6 @@ After the handshake, once the platform knows the agent's version (from `ClientHe
 `UpdateAvailable` is advisory. The agent acts on it only if it was installed with auto-update enabled and its build carries an embedded release public key; otherwise it ignores the message. When it does act, it fetches the signed manifest at `manifest_url`, verifies the manifest's Ed25519 signature against its embedded public key and each artifact's SHA-256, swaps its own binary, and exits for a clean restart on the new version. The full mechanism — signing, the offline release key, crash-loop guards — is [agent-auto-update.md](../decisions/agent-auto-update.md).
 
 This is purely additive to the protocol: an older agent that predates the message ignores the unknown `Envelope` variant, exactly as the oneof's forward-compatibility rule (below) intends.
-
-### Task Rejection
-
-The agent acks every `TaskAssignment` with exactly one `TaskAck`. A `TASK_ACK_REJECTED_*` status resolves the Task at once as `rejected`, with the reason, instead of the platform waiting for it to time out — so an agent must never stay silent on a Task it will not run.
-
-### Standing Assignments
-
-*Added in agent 0.4.0; still `meshcheck.agent.v1`.* Instead of one `TaskAssignment` per run, the platform can give a Node **standing assignments** — "run this check every `interval_seconds`, at `phase_ms`" — which the Node runs on its own clock. The platform sends an `AssignmentSet` (full or incremental) only when something changes; the Node streams signed `SlotResult`s back in `SlotResultBatch`es, each acknowledged by a `SlotResultBatchAck`. An agent opts in with `ClientHello.supports_assignments` and caps the load with `probe_budget_per_minute`; an agent that leaves it false only ever gets Tasks.
-
-**Mobile Nodes never take standing assignments.** The OS suspends a mobile agent, so it cannot keep a schedule; the platform excludes `connection_class = mobile`, and the Android app leaves `supports_assignments` false and uses the per-Task path only.
 
 ---
 

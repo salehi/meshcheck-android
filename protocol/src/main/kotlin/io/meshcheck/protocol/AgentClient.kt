@@ -241,7 +241,7 @@ class AgentClient(
 
                 envelope.update_available != null -> {
                     // We can't self-update on Android; record it so the UI can
-                    // nudge the user to update via Play / a new APK. The
+                    // nudge the user to update with a new APK. The
                     // connection stays up. manifest_url is ignored.
                     _updateAvailable.value = toAvailableUpdate(envelope.update_available!!)
                 }

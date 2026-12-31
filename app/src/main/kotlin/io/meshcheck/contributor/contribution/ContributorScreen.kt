@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -115,17 +116,14 @@ fun ContributorScreen(
         pending = false
     }
 
-    // The app can't self-update; send the user to the store listing. Falls back
-    // to the web listing when the Play Store app isn't installed (direct-APK
-    // installs).
-    fun openAppStore() {
-        val uri = "details?id=${context.packageName}"
+    // The app can't self-update; send the user to the newest release on GitHub,
+    // where every APK is published. It installs over this one in place.
+    fun openLatestRelease() {
         try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://$uri")))
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(LATEST_RELEASE_URL)))
         } catch (e: ActivityNotFoundException) {
-            context.startActivity(
-                Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/$uri")),
-            )
+            // No browser: at least show where to go.
+            Toast.makeText(context, LATEST_RELEASE_URL, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -134,7 +132,8 @@ fun ContributorScreen(
         jobsConfirmed = stats.confirmed,
         contributing = showStop,
         update = update,
-        onUpdate = ::openAppStore,
+        outdated = (connectionState as? ConnectionState.Stopped)?.reason == StopReason.OUTDATED,
+        onUpdate = ::openLatestRelease,
         onToggle = { if (showStop) stopContributing() else startContributing() },
         onUnlink = { showUnlinkConfirm = true },
     )
@@ -158,6 +157,7 @@ private fun ContributorContent(
     jobsConfirmed: Int,
     contributing: Boolean,
     update: AvailableUpdate?,
+    outdated: Boolean,
     onUpdate: () -> Unit,
     onToggle: () -> Unit,
     onUnlink: () -> Unit,
@@ -169,9 +169,25 @@ private fun ContributorContent(
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Update nudge — non-blocking; contribution continues regardless.
-        if (update != null) {
-            UpdateBanner(update, onUpdate)
+        // Update nudge. Non-blocking while the platform still accepts this
+        // version; once it does not (outdated), it is the only way forward.
+        if (outdated) {
+            UpdateBanner(
+                title = "Update required",
+                text = "Tap to download the latest version from GitHub.",
+                onUpdate = onUpdate,
+            )
+            Spacer(Modifier.height(24.dp))
+        } else if (update != null) {
+            UpdateBanner(
+                title = if (update.mandatory) "Update required" else "Update available",
+                text = if (update.mandatory) {
+                    "Version ${update.targetVersion} is required to keep contributing. Tap to download it from GitHub."
+                } else {
+                    "Version ${update.targetVersion} is available. Tap to download it from GitHub."
+                },
+                onUpdate = onUpdate,
+            )
             Spacer(Modifier.height(24.dp))
         }
 
@@ -228,7 +244,7 @@ private fun ContributorContent(
 }
 
 @Composable
-private fun UpdateBanner(update: AvailableUpdate, onUpdate: () -> Unit) {
+private fun UpdateBanner(title: String, text: String, onUpdate: () -> Unit) {
     Surface(
         onClick = onUpdate,
         modifier = Modifier.fillMaxWidth(),
@@ -237,17 +253,13 @@ private fun UpdateBanner(update: AvailableUpdate, onUpdate: () -> Unit) {
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
-                text = if (update.mandatory) "Update required" else "Update available",
+                text = title,
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = if (update.mandatory) {
-                    "Version ${update.targetVersion} is required to keep contributing. Tap to update."
-                } else {
-                    "Version ${update.targetVersion} is available. Tap to update."
-                },
+                text = text,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSecondaryContainer,
             )
@@ -289,6 +301,10 @@ private data class StateIndicator(
     val subtitle: String,
     val dotArgb: Long,
 )
+
+/** GitHub's "latest" skips the debug builds, which are pre-releases. */
+private const val LATEST_RELEASE_URL =
+    "https://github.com/salehi/meshcheck-android/releases/latest"
 
 private const val DOT_GREEN = 0xFF2E7D32
 private const val DOT_AMBER = 0xFFF9A825

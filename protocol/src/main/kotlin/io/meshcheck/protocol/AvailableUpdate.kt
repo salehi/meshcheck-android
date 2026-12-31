@@ -6,7 +6,7 @@ package io.meshcheck.protocol
  *
  * On Android the agent cannot swap its own binary — the platform's
  * self-update path (signed manifest, binary swap, restart) does not apply.
- * Instead the app surfaces this as a nudge to update via Google Play or a new
+ * Instead the app surfaces this as a nudge to update with a new
  * APK, so a sideloaded build does not silently fall behind until the protocol
  * version is finally dropped (HTTP 426). The `manifest_url` is therefore
  * intentionally not carried here.

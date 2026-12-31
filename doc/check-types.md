@@ -33,6 +33,12 @@ The platform defines six check types: `ping`, `tcp`, `http`, `dns`, `tls`,
 | `ping` | ✅ v1 (capability-gated) | A traceroute on an *unprivileged* ICMP datagram socket (`SOCK_DGRAM, IPPROTO_ICMP`) — not a raw socket. Native-implemented (the ICMP error queue is unavailable to `android.system.Os` before API 33). Advertised only when a runtime probe can open the socket. |
 | `smtp` | ⚠️ deferred | TCP port 25 is widely blocked on mobile carriers; revisit later. |
 
+The platform also has an internal job type, `sweep` (agent 0.5.0), which pings a
+whole IPv4 block for a range scan. **Mobile Nodes do not run sweeps.** The app
+does not implement or advertise the type, so the platform does not send it one. A
+stray `sweep` is treated as an unknown type: it is acked once and answered with
+`INCONCLUSIVE`, and no probe is sent.
+
 The app advertises only the types it supports in `ClientHello.Capabilities.supported_check_types`,
 and the dispatcher then only ever sends it those types. `ping` is added to that
 set — and `can_send_icmp` set to true — **only when the ICMP capability probe
